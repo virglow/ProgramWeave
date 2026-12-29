@@ -1,0 +1,2 @@
+# Chroma 0.5.23 uses capture(distinct_id, event, properties) even with telemetry disabled.
+posthog==3.25.0

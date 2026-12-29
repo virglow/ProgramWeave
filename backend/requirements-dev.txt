@@ -1,0 +1,5 @@
+-r requirements.txt
+-r requirements-compat.txt
+pytest>=8.4,<10
+pytest-asyncio>=0.25,<2
+fakeredis[lua]>=2.26,<3

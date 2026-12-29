@@ -1,0 +1,32 @@
+{
+  "skill_id": "payment_troubleshooting",
+  "name": "支付页面排障",
+  "description": "支付页面故障时优先核对交易记录",
+  "version": "1.0.0",
+  "enabled": true,
+  "allowed_roles": [
+    "general"
+  ],
+  "allowed_intents": [
+    "technical_error"
+  ],
+  "scenes": [
+    "支付页面"
+  ],
+  "symptoms": [
+    "转圈",
+    "白屏",
+    "打不开",
+    "超时",
+    "卡住"
+  ],
+  "priority": 100,
+  "steps": [
+    "check_payment_record",
+    "avoid_duplicate_payment",
+    "describe_error",
+    "check_network",
+    "contact_official_support"
+  ],
+  "max_steps": 5
+}

@@ -1,0 +1,31 @@
+{
+  "skill_id": "page_troubleshooting",
+  "name": "页面排障",
+  "description": "页面加载或显示异常时的基础检查",
+  "version": "1.0.0",
+  "enabled": true,
+  "allowed_roles": [
+    "general"
+  ],
+  "allowed_intents": [
+    "technical_error"
+  ],
+  "scenes": [],
+  "symptoms": [
+    "白屏",
+    "打不开",
+    "转圈",
+    "闪退",
+    "卡住",
+    "超时",
+    "崩溃"
+  ],
+  "priority": 20,
+  "steps": [
+    "describe_error",
+    "check_network",
+    "refresh_page",
+    "contact_official_support"
+  ],
+  "max_steps": 5
+}

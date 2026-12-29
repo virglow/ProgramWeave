@@ -1,0 +1,26 @@
+{
+  "skill_id": "login_support",
+  "name": "登录帮助",
+  "description": "根据登录异常或短信收取情况给出安全指引",
+  "version": "1.0.0",
+  "enabled": true,
+  "allowed_roles": [
+    "general"
+  ],
+  "allowed_intents": [
+    "technical_login"
+  ],
+  "scenes": [],
+  "symptoms": [
+    "收不到验证码",
+    "登录失败"
+  ],
+  "priority": 50,
+  "steps": [
+    "describe_error",
+    "check_login_status",
+    "check_sms_delivery",
+    "contact_official_support"
+  ],
+  "max_steps": 5
+}

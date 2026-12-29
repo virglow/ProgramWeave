@@ -1,0 +1,21 @@
+{
+  "skill_id": "service_guide",
+  "name": "服务指南",
+  "description": "介绍公开查询范围和当前限制",
+  "version": "1.0.0",
+  "enabled": true,
+  "allowed_roles": [
+    "general"
+  ],
+  "allowed_intents": [
+    "service_guide"
+  ],
+  "scenes": [],
+  "symptoms": [],
+  "priority": 10,
+  "steps": [
+    "list_services",
+    "explain_limits"
+  ],
+  "max_steps": 5
+}
