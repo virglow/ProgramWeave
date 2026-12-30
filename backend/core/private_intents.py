@@ -66,10 +66,15 @@ _PAYMENT_HELP = re.compile(
 _CANCEL_RESULT = re.compile(r"(?:订单|这单|这笔).{0,10}(?:取消|撤销)(?:了吗|了没|成功了吗|没有|了么)$")
 _CANCEL_POSITION = re.compile(r"(取消|撤销)第[一二两三四五六七八九十百0-9]+[单笔](?:订单)?")
 _HANDOFF = re.compile(r"转(?:接|到)?人工|找人工|人工客服|真人客服|换真人|联系人工")
+_DECLINE = re.compile(rf"(?:不需要|不想|不用|无需|不要|不必|别|不)(?:再|帮我|替我|给我)*(?:{_HANDOFF.pattern})(?:客服)?")
 _COMPLAINT = re.compile(r"投诉|升级处理")
 _CONTACT_PROMPT = re.compile(rf"(?:{_HANDOFF.pattern}|{_COMPLAINT.pattern})(?:好吗|吗|么|呢)?")
 _UNREQUESTED = re.compile(r"不要|不用|无需|不必|不想|别|不是要|如果|假设|假如|建议|听说|模型|助手说|不(?:转|投诉|找人工)")
 _CHECK = re.compile(r"查|核实|核对|为什么|怎么还|吗|了吗|是否|了没|多少|几张|呢|(?:何时|什么时候)到账")
+
+
+def normalize_decline(message):
+    return _DECLINE.sub("不要转人工", message)
 
 
 def ticket_followup(text):
@@ -100,13 +105,13 @@ def restricted_fields(message):
     return re.search(r"座位|座号|购票人|持票人|身份证|证件号|手机号|二维码|取票码|验证码|代查他人|别人的订单", message)
 
 
-def _contacts(parts):
+def _contacts(parts, *, formal=False):
     # A report accompanying an explicit handoff is not an order query.
     targets = {}
     for part in parts:
         if _UNREQUESTED.search(part) or _DENIED.match(part):
             continue
-        if _HANDOFF.search(part):
+        if _HANDOFF.search(part) or formal and re.fullmatch(r"(?:我)?(?:要求|需要|想要)人工[。？！!?]?", part):
             targets[I.HUMAN_HANDOFF] = None
         if _COMPLAINT.search(part):
             targets[I.COMPLAINT] = None
@@ -218,11 +223,11 @@ def _excluded(text):
     return fields
 
 
-def identify(message: str) -> IntentFacts:
-    return identify_with_reads(message)[0]
+def identify(message: str, *, formal=False) -> IntentFacts:
+    return identify_with_reads(message, formal=formal)[0]
 
 
-def identify_with_reads(message: str) -> tuple[IntentFacts, str]:
+def identify_with_reads(message: str, *, formal=False) -> tuple[IntentFacts, str]:
     """Keep affirmative clauses local to billing normalization, outside role views."""
     numbered = prepare_input(message).number is not None
     goals, purposes, technical = {}, {}, {}
@@ -243,7 +248,7 @@ def identify_with_reads(message: str) -> tuple[IntentFacts, str]:
     count = int(numbered) + len(original.positions) + int(original.only)
     blocked = bool(_RISK.search(message) or count > 1 or count and _ANOTHER.search(message))
     parts = list(_clauses(message))
-    contacts = _contacts(parts)
+    contacts = _contacts(parts, formal=formal)
     denied = set()
     reported = None
     consequence = current_order = False

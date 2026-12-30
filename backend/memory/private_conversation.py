@@ -8,6 +8,7 @@ from application.private_receipt import Stop, encode
 from auth.session_store import digest
 from core.private_state import Candidates, State
 from memory.private_store import DAY
+from core.ticket_profile import BETA
 
 
 @dataclass(frozen=True, repr=False)
@@ -28,9 +29,9 @@ class Snapshot:
 
 
 class ConversationStore:
-    def __init__(self, records, keys, identity, clock):
+    def __init__(self, records, keys, identity, clock, *, profile=BETA):
         self.records, self.keys, self.clock = records, keys, clock
-        self.prefix = "pw:beta1:" + digest(identity.conversation)
+        self.prefix = profile.prefix + digest(identity.conversation)
         self.scope = digest(encode([identity.user, identity.login, identity.conversation]))
         self.head_key = self.prefix + ":head"
 
@@ -98,6 +99,20 @@ class ConversationStore:
         if not self._active(pointer, "receipt", self.clock()) or await self._read(pointer) != receipt:
             raise Stop()
         return pointer["until"]
+
+    async def handoff_receipt(self, snap, version, mode):
+        """Only the preceding committed work in this conversation can supply a summary."""
+        pointer = snap.head["index"].get(snap.state.handoff_source)
+        if not self._active(pointer, "receipt", self.clock()):
+            return None
+        old = await self._read(pointer)
+        if (old.get("transport_view") != self.view(snap.head, version, mode)
+                or old["kind"] != "answer" or not 0 <= self.clock() - old["at"] < 600
+                or not old["refs"] or old["refs"] != old["required"]
+                or any((r["ref"], r["version"]) != (snap.state.bound, snap.state.bound_version)
+                       for r in old["refs"])):
+            return None
+        return old
 
     async def retry_page(self, snap, target):
         """Resolve the pinned selection for this retry only, never restore a work page."""

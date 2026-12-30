@@ -6,13 +6,14 @@ import sqlite3
 from fastapi.responses import JSONResponse
 from redis.exceptions import RedisError
 from core.runtime_profile import alpha_offline
+from core.ticket_profile import V010
 
 COOKIE = "pw_session"
 
 
 def session_cookie(request=None):
-    if request is not None and getattr(request.app.state, "beta", None) is not None:
-        return "pw_beta_session"
+    if request is not None and (runtime := getattr(request.app.state, "beta", None)) is not None:
+        return runtime.profile.cookie
     return "pw_alpha_session" if alpha_offline() else COOKIE
 
 
@@ -30,6 +31,12 @@ def same_origin(request):
 
 async def authenticate_request(request, call_next):
     route = (request.method, request.url.path)
+    runtime = getattr(request.app.state, "beta", None)
+    declared = request.headers.getlist("x-pw-mode")
+    profile = runtime.profile if runtime is not None else None
+    if (profile == V010 or declared) and (not profile or declared != [profile.protocol]):
+        return JSONResponse({"detail": "客户端版本不匹配"}, status_code=403,
+                            headers={"Cache-Control": "no-store"})
     if route == ("GET", "/health"):
         return await call_next(request)
     login = route == ("POST", "/auth/login")

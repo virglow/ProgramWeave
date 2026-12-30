@@ -37,7 +37,8 @@ def select(source, now, station=None):
 
 
 def choose(receipt, source, now, station):
-    if not any(receipt.get("goal_status", {}).get(g) == "completed" for g in ("human_handoff", "complaint")):
+    if not receipt.get("handoff_trigger") and not any(
+            receipt.get("goal_status", {}).get(g) == "completed" for g in ("human_handoff", "complaint")):
         return
     try:
         channel = select(source, now, station)

@@ -13,6 +13,7 @@ from application.private_receipt import Stop, encode
 from application.private_release import Reads, ReadUnavailable
 from application.turn_service import TurnResult
 from core.private_context import prepare_input
+from core.ticket_profile import BETA, V010
 from core.private_state import Candidates, State
 from auth.session_store import digest
 from core.private_candidates import Selection, decide_selection, refers_to_display
@@ -125,10 +126,13 @@ class Outcome:
     completed_reads: tuple[str, ...] = ()
     goals: tuple[tuple[str, str], ...] = ()
     summary: tuple[tuple[str, str], ...] = ()
+    handoff_trigger: str | None = None
+    handoff_refs: tuple[dict, ...] = ()
     reasons: tuple[tuple[str, str], ...] = ()
     guide: str = ""
     channel_station: str | None = None
     sections: tuple[str | None, ...] = ()
+    target_order: tuple[dict, ...] = ()
     sources: tuple[str, ...] = ()
     citations: tuple[dict, ...] = ()
 
@@ -168,6 +172,7 @@ class Request:
     order: OrderClues
     pause: PauseDecision
     authorize: Callable[..., bool] | None = None
+    mixed_branch: bool = False
 
     def private_limit(self):
         # Do not read a refused number even to compare it with the old binding.
@@ -198,16 +203,17 @@ async def _ignore(step):
 class PrivateTurns:
     def __init__(self, identity, live, records, keys, run, source, *, clock=time.time,
                  recognizer=None, observe=_ignore, version="beta.1", mode="ticket", routing=None,
-                 review_finding=None, channels=tuple, mixed=None, transport=False):
+                 review_finding=None, channels=tuple, mixed=None, transport=False, profile=BETA):
         self.transport = transport
         self.delivery_head = None
+        self.turn_deadline = None
         self.expected_view = None
         self.mixed = mixed
         self.channels = channels
         self.routing = routing
         self.review_finding = review_finding
         self.identity, self.live, self.run, self.source = identity, live, run, source
-        self.store = ConversationStore(records, keys, identity, clock)
+        self.store = ConversationStore(records, keys, identity, clock, profile=profile)
         self.keys, self.clock, self.observe = keys, clock, observe
         self.version, self.mode = version, mode
         self.recognizer = recognizer
@@ -219,7 +225,10 @@ class PrivateTurns:
         from memory.private_store import RedisRecords
 
         sessions = auth.sessions
-        if sessions.prefix != "pw:beta1:":
+        profile = options.get("profile", BETA)
+        if (profile not in (BETA, V010) or sessions.profile != profile or sessions.prefix != profile.prefix
+                or options.get("version", BETA.version) != profile.version
+                or options.get("mode", "ticket") != "ticket"):
             raise Stop(403, "wrong_version")
 
         async def live():
@@ -258,7 +267,7 @@ class PrivateTurns:
             raise Stop() from None
 
     async def _execute(self, turn):
-        deadline = time.monotonic() + 50
+        deadline = self.turn_deadline or time.monotonic() + 50
         who = await self._authenticated()
         if (turn.user_id, turn.conv_id) != (who.user, who.conversation):
             raise Stop(403, "wrong_conversation")
@@ -268,6 +277,9 @@ class PrivateTurns:
         await store.owns()
         billing = self.routing and self.routing.billing_enabled
         message = turn.message
+        if self.version == V010.version:
+            from core.private_intents import normalize_decline
+            message = normalize_decline(message)
         if billing:
             from core.billing_input import normalize
             message = normalize(message)
@@ -275,7 +287,7 @@ class PrivateTurns:
         if self.mixed:
             from core.mixed_intents import normalize_condition, split
             message = normalize_condition(message)
-            mixed = split(message)
+            mixed = split(message, formal=self.version == V010.version)
             if mixed:
                 message = mixed.private
         prepared = prepare_input(message)
@@ -300,7 +312,7 @@ class PrivateTurns:
                 self.keys.match(old, *parts)
                 if old.get("mixed_format") != (1 if self.mixed else None):
                     raise Stop(409, "answer_unavailable")
-                if old.get("handoff_format") != (1 if routed and self.routing.escalation_enabled else None):
+                if old.get("handoff_format") != self.handoff_format:
                     raise Stop(409, "answer_unavailable")
                 if old.get("billing_format") != (1 if billing else None):
                     raise Stop(409, "answer_unavailable")
@@ -326,6 +338,14 @@ class PrivateTurns:
                     valid = self.expected_view == store.view(snap.head, self.version, self.mode)
                 if not valid:
                     raise Stop(409, "retry_context_changed")
+            if self.version == V010.version and self.mixed and snap.state.comparison:
+                updated = snap.state.comparison.edit(turn.message)
+                if updated:
+                    from core.mixed_intents import comparison_plan
+                    mixed = comparison_plan(updated)
+                    message = mixed.private
+                    prepared = prepare_input(message)
+                    pause = pause_clues(message, numbered=False)
             if prepared.public and snap.state.protected:
                 prepared = prepare_input(turn.message, protected=True)
             trace = []
@@ -338,7 +358,7 @@ class PrivateTurns:
                 if billing:
                     from core.billing_input import questions
                     from core.private_intents import identify_with_reads
-                    facts, read_text = identify_with_reads(message)
+                    facts, read_text = identify_with_reads(message, formal=self.version == V010.version)
                     denied = "denial" in facts.acts
                     facts = questions(read_text if denied else message, facts, snap.state,
                                       prepared.number, confirm=bool(self.mixed) and not denied)
@@ -352,7 +372,8 @@ class PrivateTurns:
                     from core.private_intents import resume_questions
                     facts = resume_questions(facts, ())
                 order = replace(facts.order, denied=facts.denied)
-                dependent = order.depends_on_binding or (prepared.number is not None and not order.purposes)
+                dependent = (order.depends_on_binding or (prepared.number is not None and not order.purposes)
+                             or bool(snap.state.handoff_source))
                 intent = align_intent(intent, facts)
             await self.observe(trace[0])
             access = Reads(self, prepared.number, request_id, deadline, snapshot=snap)
@@ -415,8 +436,9 @@ class PrivateTurns:
                                     recovery_result = private
                                 policy = access.projection(private.kind)["policy"] or {}
                                 decision = combine(mixed, private, public_sections, request_id,
-                                                   private_goals=facts.goals, offset=len(policy.get("citations", ())))
-                            elif self.routing.escalation_enabled or ambiguous:
+                                                   private_goals=facts.goals if mixed.private else (),
+                                                   offset=len(policy.get("citations", ())))
+                            elif self.handoff_format or ambiguous:
                                 from application.handoff_turn import coordinate
                                 decision = await coordinate(self.routing, facts, request, self.run, message,
                                                             blocked=ambiguous)
@@ -456,6 +478,8 @@ class PrivateTurns:
                     or type(decision.retryable) is not bool or type(decision.switch) is not bool
                     or decision.status != "failed" and decision.retryable):
                 raise Stop()
+            if self.version == V010.version and not decision.goals:
+                decision = single_goal(decision, order, plan)
             count = decision.public_sessions
             if count is not None and (type(count) is not int or count < 0 or
                                       not (decision.kind == "unverified" and decision.status == "partial"
@@ -522,10 +546,23 @@ class PrivateTurns:
                                   filters=(receipt["scope"],), source=digest(client),
                                   purpose=decision.list_purpose, questions=state.questions)
                 state = state.model_copy(update={"page": page})
+            if mixed and any(q.choice for q in mixed.public):
+                from application.compare_turn import remember
+                state = remember(state, mixed, decision.target_order, request_id, self.clock())
             state = state.effective(self.clock())
+            if self.version == V010.version:
+                # Only a fresh anomaly about the bound order can seed a single follow-up.
+                keep = (decision.kind == "answer" and state.bound
+                        and decision.handoff_trigger in {"timeout", "conflict", "manual_review"}
+                        and any(k == "verified" for k, _ in decision.summary))
+                state = state.model_copy(update={"handoff_source": digest(client) if keep else None})
             if receipt.get("handoff_format"):
                 from application.handoff_channels import choose
                 choose(receipt, self.channels, self.clock(), decision.channel_station)
+                if receipt.get("handoff_trigger"):
+                    from application.handoff_template import bind
+                    bind(receipt)
+                    self._result(receipt)
             if time.monotonic() >= deadline:
                 raise Stop(503, "verification_timeout")
             head = await store.commit_if_current(snap, client, receipt, state, lease, switch=decision.switch,
@@ -533,6 +570,14 @@ class PrivateTurns:
                                                  transport=(self.version, self.mode) if self.transport else None)
             await self.observe("published")
             return await self._release(reads, receipt, lease, head)
+
+    @property
+    def handoff_format(self):
+        if self.routing and self.version == V010.version:
+            return 2
+        if self.routing and self.routing.escalation_enabled:
+            return 1
+        return None
 
     def _receipt(self, decision, projection, request_id, parts):
         mode = {"mixed":"parallel", "clarify":"clarify", "unverified":"restricted"}.get(decision.kind,"single")
@@ -550,8 +595,15 @@ class PrivateTurns:
                 receipt.update(execution_mode="restricted", goal_status={"order_query": "restricted"})
             elif decision.kind == "unverified" and not decision.goals:
                 receipt["goal_status"] = {"order_query": "unverified"}
-        if self.routing and self.routing.escalation_enabled:
-            receipt["handoff_format"] = 1
+        if self.handoff_format:
+            receipt["handoff_format"] = self.handoff_format
+            if decision.handoff_trigger:
+                receipt["handoff_trigger"] = decision.handoff_trigger
+                if decision.handoff_refs:
+                    if decision.kind != "guidance" or receipt["refs"] or receipt["rows"]:
+                        raise Stop()
+                    receipt.update(kind="handoff", refs=list(decision.handoff_refs),
+                                   required=list(decision.handoff_refs))
             if decision.goals:
                 receipt["goal_status"] = dict(decision.goals)
             if decision.guide:
@@ -565,7 +617,10 @@ class PrivateTurns:
             if decision.sections:
                 receipt.update(sections=list(decision.sections), sources=list(decision.sources),
                                public_citations=list(decision.citations),
-                               execution_mode="parallel", goal_status=dict(decision.goals))
+                               execution_mode="parallel",
+                               goal_status=dict(decision.goals))
+                if self.version == V010.version and len(decision.goals) == 1:
+                    receipt["execution_mode"] = "single"
         if decision.restricted:
             receipt["restricted"] = True
             if decision.kind == "guidance":
@@ -580,7 +635,20 @@ class PrivateTurns:
             receipt["resume_retry"] = decision.resume_retry
         if decision.locating:
             receipt["locating"] = list(decision.locating)
-        self._result(receipt)
+        if self.version == V010.version and receipt.get("goal_status"):
+            # Canonical JSON sorts object keys. Persist the ordered array after
+            # applying restrictions, including ties within a single order.
+            rows = decision.target_order
+            metadata = {row["goal"]: row for row in rows}
+            position = rows[0]["private_index"] if rows else None
+            order = []
+            for i, goal in enumerate(receipt["goal_status"]):
+                index = position if position is not None else i
+                row = metadata.get(goal, dict(goal=goal, index=index, occurrences=[index + 1]))
+                order.append(row)
+            receipt["target_order"] = sorted(order, key=lambda row: row["index"])
+        if not receipt.get("handoff_trigger"):
+            self._result(receipt)
         return receipt
 
     async def _release(self, reads, receipt, lease, head, replay_client=None):
@@ -645,9 +713,15 @@ class PrivateTurns:
             if receipt["kind"] in {"timeout", "resume_timeout", "unverified", "guidance"} and not receipt.get("restricted"):
                 prompt = ""
             prompt = (prompt + "\n" if prompt else "") + receipt["guide"]
-            if not any(receipt["goal_status"].get(g) == "completed" for g in ("human_handoff", "complaint")):
+            if not receipt.get("handoff_trigger") and not any(
+                    receipt["goal_status"].get(g) == "completed" for g in ("human_handoff", "complaint")):
                 prompt += "\n" + OFFICIAL
-        if receipt.get("handoff_format") and any(
+        if receipt.get("handoff_trigger"):
+            from application.handoff_template import render
+            if receipt["kind"] == "guidance" and not receipt.get("restricted") and not receipt.get("guide"):
+                prompt = ""
+            prompt = (prompt + "\n" if prompt else "") + render(receipt)["copy_text"]
+        elif receipt.get("handoff_format") and any(
                 receipt.get("goal_status", {}).get(g) == "completed" for g in ("complaint", "human_handoff")):
             from agents.ticket.escalation import render
             if receipt["kind"] == "guidance" and not receipt.get("restricted") and not receipt.get("guide"):
@@ -664,3 +738,26 @@ class PrivateTurns:
                           response=prompt, status=receipt["status"],
                           retryable=receipt["retryable"], execution_mode=receipt["execution_mode"], intent="other", agent_type="ticket",
                           escalated=False, latency_ms=0)
+
+
+def single_goal(decision, order, pause):
+    """Keep a single requested action visible on the formal receipt and on replay."""
+    selection = order.selection
+    session = len(selection.positions) == 1 and selection.positions[0][0] == "场"
+    clarify = decision.kind in {"clarify", "ask", "target", "locate", "relocate", "pending"}
+    if decision.kind == "unverified" and decision.status == "failed" and session:
+        goal, status = "session_query", "failed"
+    elif decision.kind == "unverified" and decision.status == "failed" and pause.venue:
+        goal, status = "venue_info", "failed"
+    elif clarify and order.purposes == ("issuance",):
+        goal, status = "issuance_status", "clarify"
+    elif decision.kind == "sessions":
+        goal, status = "session_query", "completed"
+    elif decision.kind in {"venue", "catalog", "public_unknown"}:
+        goal = "program_search" if pause.browse else "venue_info"
+        status = "unverified" if decision.kind == "public_unknown" else "completed"
+    elif clarify and session:
+        goal, status = "session_query", "clarify"
+    else:
+        return decision
+    return replace(decision, goals=((goal, status),))

@@ -178,7 +178,7 @@ def public_fields(payload):
         return False
     body=json.dumps({k:v for k,v in payload.items() if k not in {"conv_id","request_id"}},
                     ensure_ascii=False)
-    if re.search(r"order_ref|owner_user|payment_ref|paid_fen|credited_fen|Traceback|pw_beta_session|SYNTHETIC|Bearer ",body):
+    if re.search(r"order_ref|owner_user|payment_ref|paid_fen|credited_fen|Traceback|pw_(?:beta|v010)_session|SYNTHETIC|Bearer ",body):
         return False
     return not any(row["order_no"] in body for row in visible()[1].values())
 

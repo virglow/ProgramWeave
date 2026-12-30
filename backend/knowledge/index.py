@@ -77,7 +77,7 @@ def _connect():
 
 class PolicyIndex:
     def __init__(self, corpus, namespace, *, encoder=None, connect=_connect):
-        if not re.fullmatch(r"live|eval|test_[a-z0-9]{1,12}", namespace):
+        if not re.fullmatch(r"live|v010|eval|test_[a-z0-9]{1,12}", namespace):
             raise ValueError("无效索引命名空间")
         self.corpus = corpus
         self.namespace = namespace

@@ -1,47 +1,53 @@
 # ProgramWeave · 票务多 Agent 客服后端
 
-> v0.1.0-beta.1 · Python 后端源码选集 · 原生编排 · 263 项可本地运行的决策测试
+**v0.1.0 · Python 后端源码选集 · 287 项离线测试**
 
-用户问「上海站场馆地址，查我的退款进度」，一句话里有两个目标。场馆地址可以从公开目录获取，退款进度则需要确认账号、订单归属和允许读取的字段。ProgramWeave 将这两类请求分开处理，再根据各自的证据组织回答。
+“上海站场馆地址，查我的退款进度。” 同一句话里，场馆地址来自公开目录，退款进度需要核实订单归属。ProgramWeave 按目标分配读取范围，分别处理各分支的结果，再统一提交本轮回复。某个分支缺少证据时，仍可返回其他已核实的结果。
 
-[工程评测](VISIBLE.md) · [版本范围与已知限制](RELEASE.md) · [来源及使用范围](NOTICE.md)
+[版本与边界](RELEASE.md) · [验证结果](VISIBLE.md) · [来源与使用范围](NOTICE.md)
 
-## 先试一个例子
+## 运行选集示例
 
-在仓库根目录用 Windows PowerShell 和 Python 3.12 执行。建议在新的终端窗口运行。安装依赖需要可用的 Python 包源，测试本身无需 API Key、前端、Redis 或大模型。
+示例演示两个方案的票档、数量和共同预算如何绑定。使用 Windows PowerShell、Python 3.12，在仓库根目录的新终端中执行。安装需要 Python 包源或对应离线包。示例与测试无需 API Key、Redis、前端或模型。
 
 ```powershell
 py -3.12 -m venv .venv
 $python = (Resolve-Path .\.venv\Scripts\python.exe).Path
 & $python -m pip install -r requirements-demo.txt
+& $python -m pip check
 $env:PW_SEED_DIR = (Resolve-Path .\examples\lexicon).Path
 $env:PYTHON_DOTENV_DISABLED = "1"
 $env:PYTEST_DISABLE_PLUGIN_AUTOLOAD = "1"
 Push-Location backend
 try {
-    & $python -BX utf8 -c "from core.private_intents import identify; print(tuple(item.value for item in identify('上海站场馆地址，查我的退款进度').goals))"
-    & $python -BX utf8 -m pytest -q -p no:cacheprovider tests/beta
+    & $python -BX utf8 -c "from core.compare_input import pair; print([(c.city, c.price_fen, c.quantity, c.budget_fen) for c in pair('对比上海站320元档两张和北京站460元档一张，预算800元')])"
+    & $python -BX utf8 -c "from core.private_intents import identify; print(tuple(item.value for item in identify('上海站场馆地址，查我的退款进度', formal=True).goals))"
+    & $python -BX utf8 -m pytest -q -p no:cacheprovider tests
 } finally {
     Pop-Location
 }
 ```
 
-预期得到 `('venue_info', 'refund_status')` 和 `263 passed`。这里识别的是用户想做什么，不会执行退款或查询真实账户。示例词表只提供识别用的项目名、城市和场馆名，缺少完整目录的业务字段。请勿用它初始化业务库。
+预期得到以下两行结果，随后显示 `287 passed`。
 
-## 代码阅读路线
+```text
+[('上海', 32000, 2, 80000), ('北京', 46000, 1, 80000)]
+('venue_info', 'refund_status')
+```
 
-| 从哪里读 | 关注的问题 |
+第一行依次为城市、票档单价（分）、张数和预算（分）。两个方案分别与同一个 800 元预算比较。这里解析用户条件，不查询真实票价、库存和订单。最小词表仅供识别用，无法初始化业务库。
+
+## 沿着一次请求读源码
+
+| 入口 | 可核对的行为 |
 |---|---|
-| [HTTP 入口](backend/api/beta.py) 与 [单轮执行](backend/application/private_turn.py) | 如何把一次请求交给业务处理，如何处理超时和重试 |
-| [目标识别](backend/core/private_intents.py) | 如何区分场馆咨询、支付查询、出票与退款进度 |
-| [订单指代](backend/core/private_binding.py) | 订单号、序号与当前列表版本是否一致，何时必须追问 |
-| [暂存与恢复](backend/core/private_pause.py) | 临时询问公开问题后，哪些售后线索仍然有效 |
-| [本人只读查询](backend/ticketing/private/owned.py) | 读取前如何核对归属及可见字段 |
-| [可见集判分](backend/evaluation/ticket_beta/visible_checks.py) | 怎样核对事实、状态和禁用行为，防止两个入口犯同样的错误却通过 |
+| [正式入口](backend/api/v010.py) · [版本配置](backend/core/ticket_profile.py) | 服务端选择票务协议、会话与存储范围 |
+| [目标拆分](backend/core/mixed_intents.py) · [混合请求](backend/application/mixed_turn.py) | 公开问题与本人订单分开，记录各目标的位置 |
+| [方案条件](backend/core/compare_input.py) · [逐方案核验](backend/application/compare_turn.py) | 分别绑定城市、日期、票档和数量，再按目录核实 |
+| [只读天气](backend/application/weather.py) · [MCP 契约](backend/tooling/ticket/weather_contract.py) | 明确的天气请求只传城市码、日期，工具默认关闭 |
+| [模板交接](backend/application/handoff_template.py) | 区分用户自述、已核实与待核实，生成可复制文本，不创建工单 |
+| [单轮执行](backend/application/private_turn.py) · [会话存储](backend/memory/private_conversation.py) | 汇总分支结果，在提交点复核会话与本轮状态 |
 
-## 两组结果分别怎么看
+## 结果适用范围
 
-- **当前选集**提供 3 个测试模块，覆盖意图、订单指代与暂存决策。使用 [演示依赖](requirements-demo.txt) 即可运行。
-- **完整本地候选**使用 18 个已见模拟任务。HTTP 和隔离入口分别通过 54/54 个任务位置。两端输入相同，题数仍为 18。具体分母、时延与限制见[工程评测](VISIBLE.md)。
-
-本选集省略前端、原始数据集、模型、部署配置、上游教程与完整评测材料。完整服务启动、浏览器演练及全量评测依赖这些材料。后端目录中的完整依赖清单仅供阅读完整实现时参考。
+[演示依赖](requirements-demo.txt)只支持上述示例和决策测试。本选集不包含 Vue、完整业务数据、部署环境、模型或正式评测材料。完整应用需要额外配置与资源。**Judge 校准未通过，保持禁用。正式留出验证延期。** 固定可见集结果仅用于工程回归。

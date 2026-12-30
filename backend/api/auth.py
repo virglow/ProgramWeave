@@ -13,8 +13,8 @@ class Login(BaseModel):
 
 
 def profile(user, response, sessions):
-    if getattr(sessions, "prefix", "") == "pw:beta1:":
-        response.headers["X-PW-Mode"] = "beta"
+    if getattr(sessions, "profile", None) is not None:
+        response.headers["X-PW-Mode"] = sessions.profile.protocol
     response.headers["X-CSRF-Token"] = user.csrf
     return {"user_id": user.user_id, "nickname": user.nickname,
             "expires_in": max(0, user.expires_at - int(sessions.clock())), "idle_seconds": sessions.idle}

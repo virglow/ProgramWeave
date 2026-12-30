@@ -8,7 +8,7 @@ from time import monotonic
 from application.handoff_turn import coordinate
 from core.intent_schema import TicketIntent as I
 from core.private_context import view_for
-from core.ticket_candidates import present
+from core.ticket_candidates import present, select_candidate
 from core.ticket_state import CandidateSet, Filters, TicketConversationState, TurnDraft
 from ticketing.models import Status
 from tooling.ticket.contracts import SessionRow
@@ -23,6 +23,8 @@ class Section:
     route: str = ""
     citations: tuple = ()
     page: CandidateSet | None = None
+    recognition: dict | None = None
+    option: dict | None = None
 
 
 def sessions(programs, fields, at):
@@ -69,23 +71,44 @@ def venue(programs, fields):
     return Section("completed", f"{place}，{address}。", tuple(r.session_id + ":v1" for r in rows), place)
 
 
-async def public(router, programs, travel, policy, question, deadline, at):
+def select_session(programs, page, position, at):
+    state = TicketConversationState(active_intent="session_query", filters=page.filters,
+                                    resolved=page.scope, candidates=page)
+    draft = TurnDraft(state, "session_query", "public")
+    chosen = select_candidate(draft, programs, {"reference_type": ["session"],
+                                               "candidate_index": [position]}, at)
+    if chosen.clarification:
+        return Section("clarify", "请重新查询场次后选择。")
+    target = chosen.state.resolved.session_id
+    shown = present(draft, programs, "session", (target,), now=at)
+    return Section("completed", f"第{position}场 " + shown.lines[0].partition(". ")[2], (target + ":v1",))
+
+
+async def public(router, programs, travel, policy, question, deadline, at, page=None):
     try:
-        return await lookup(router, programs, travel, policy, question, deadline, at)
+        return await lookup(router, programs, travel, policy, question, deadline, at, page)
     except (ValueError, TypeError, KeyError, OSError, AttributeError, RuntimeError):
         topic = {I.REFUND_RULE: "退票规则", I.SESSION_QUERY: "演出场次"}.get(question.goal, "场馆信息")
         return Section("failed", topic + "暂时无法核验。")
 
 
-async def lookup(router, programs, travel, policy, question, deadline, at):
+async def lookup(router, programs, travel, policy, question, deadline, at, page=None):
     if not question.fields:
         return Section("clarify", "请补充可核对的演出项目、站点或场馆名称。")
     item, = router.plan((question.goal,))
-    fields = view_for(item.role, goal=question.goal, facts=dict(question.fields))
+    facts = dict(question.fields)
+    position = facts.get("position")
+    if position is not None:
+        if not page or page.kind != "session" or not 1 <= position <= len(page.ordered_ids):
+            return Section("clarify", "请重新查询场次后选择。")
+        facts = {"session_id": page.ordered_ids[position - 1]}
+    fields = view_for(item.role, goal=question.goal, facts=facts)
     limit = min(deadline, monotonic() + 15)
     if await router.dispatch(item, (fields,), remaining=limit - monotonic()):
         if question.goal == I.SESSION_QUERY:
             async with asyncio.timeout(min(3, limit - monotonic())):
+                if position is not None:
+                    return await asyncio.to_thread(select_session, programs, page, position, at)
                 return await asyncio.to_thread(sessions, programs, fields, at)
         if question.goal == I.REFUND_RULE:
             if not policy:
@@ -118,15 +141,41 @@ async def lookup(router, programs, travel, policy, question, deadline, at):
 
 async def execute(flow, plan, router, facts, request, run):
     async def private():
-        return await coordinate(router, facts, request, run, plan.private, blocked=plan.blocked, mixed=True)
+        if not plan.private:
+            from application.private_turn import Outcome
+            return Outcome("guidance", state=request.state.model_copy(update={"protected": True}))
+        branch = replace(request, mixed_branch=True)
+        return await coordinate(router, facts, branch, run, plan.private, blocked=plan.blocked, mixed=True)
 
     deadline = request.reads.deadline
     at = request.reads.beta.clock()
+    page = request.state.effective(at).public_page
+    if page and (not request.admitted or request.admitted[1] != page.source_request_id):
+        page = None
     tasks = [asyncio.create_task(private())]
-    tasks.extend(asyncio.create_task(public(router, flow.programs, flow.travel, flow.policy, q, deadline, at))
-                 for q in plan.public)
+    for q in plan.public:
+        if q.goal == "weather":
+            branch = flow.weather.lookup(flow.programs, dict(q.fields), at, deadline)
+        elif q.goal == I.PROGRAM_COMPARE:
+            from application.compare_turn import compare_side
+            branch = compare_side(router, flow.programs, flow.policy, q.choice, deadline, at)
+        elif q.text or q.goal == I.SERVICE_GUIDE:
+            branch = flow.public_queries.answer(q, deadline, request.reads.request)
+        else:
+            source = page if "position" in dict(q.fields) else None
+            branch = public(router, flow.programs, flow.travel, flow.policy, q, deadline, at, source)
+        tasks.append(asyncio.create_task(branch))
     try:
-        base, *sections = await asyncio.gather(*tasks)
+        base, *sections = await asyncio.gather(*tasks, return_exceptions=True)
+        if isinstance(base, BaseException):
+            raise base
+        for i, section in enumerate(sections):
+            if isinstance(section, asyncio.CancelledError):
+                choice = plan.public[i].choice
+                option = dict(name=choice.program, city=choice.city) if choice else None
+                sections[i] = Section("failed", "该项查询中断，暂时无法核验。", option=option)
+            elif isinstance(section, BaseException):
+                raise section
     finally:
         for task in tasks:
             task.cancel()
@@ -141,17 +190,22 @@ def combine(plan, base, sections, request_id, *, private_goals=(), offset=0):
         goals["order_query"] = "clarify"
     for goal in private_goals:
         goals.setdefault(goal.value, "clarify")
-    parts = [(plan.position, None)]
+    parts = [(plan.position, None)] if plan.private else []
+    metadata = []
+    for goal in dict.fromkeys(name for name, _ in plan.positions):
+        indices = [i for name, i in plan.positions if name == goal]
+        metadata.append(dict(goal=goal, index=indices[0], occurrences=[i + 1 for i in indices]))
     sources = []
     citations = []
     seen = Counter()
+    alternatives = []
     for q, section in zip(plan.public, sections, strict=True):
         if section.page:
             page = section.page.model_copy(update={"source_request_id": request_id})
             base = replace(base, state=base.state.model_copy(update={"public_page": page}))
-        seen[q.goal] += 1
-        suffix = f"_{seen[q.goal]}" if seen[q.goal] > 1 else ""
-        goals[q.goal.value + suffix] = section.status
+        seen[q.code] += 1
+        suffix = f"_{seen[q.code]}" if seen[q.code] > 1 else ""
+        goals[q.code + suffix] = section.status
         if section.route:
             goals['travel' + suffix] = section.route
         line = section.line
@@ -159,15 +213,46 @@ def combine(plan, base, sections, request_id, *, private_goals=(), offset=0):
             line = re.sub(r"\[(\d+)\]", lambda m: f"[{int(m[1])+offset}]", line)
             citations.extend(dict(row, index=row["index"]+offset) for row in section.citations)
             offset += len(section.citations)
-        parts.append((q.index, "公开信息 · " + line))
+        heading = "公开信息"
+        if q.choice:
+            from application.compare_turn import summary
+            heading = "方案二" if alternatives else "方案一"
+            if alternatives and (note := summary(alternatives[0], section)):
+                line += "\n" + note
+            alternatives.append(section)
+        parts.append((q.index, heading + " · " + line))
+        fields = dict(q.fields)
+        label = "".join(fields.get(k, "") for k in ("program_name", "city", "venue_name", "tier", "technical"))
+        if "position" in fields:
+            label = f"第{fields['position']}场"
+        occurrences = [i + 1 for i in q.occurrences]
+        metadata.append(dict(goal=q.code + suffix, label=label, index=q.index, occurrences=occurrences,
+                             citations=list(range(offset - len(section.citations) + 1, offset + 1))))
+        if section.recognition:
+            metadata[-1]["recognition"] = section.recognition
+        if section.option is not None:
+            row = metadata[-1]
+            row.update(label=section.option.get("name", "") + section.option.get("city", ""),
+                       option=dict(section.option, sources=list(section.sources), status=section.status,
+                                   citations=row["citations"]))
+            if "entry_status" in section.option:
+                goals["entry_rule" + suffix] = section.option["entry_status"]
+                metadata.append(dict(goal="entry_rule" + suffix, label=row["label"], index=q.index,
+                                     occurrences=occurrences, citations=row["citations"]))
+        if section.route:
+            metadata.append(dict(goal="travel" + suffix, label=label, index=q.index,
+                                 occurrences=occurrences, citations=[]))
         sources.extend(section.sources)
     status = base.status
     if "completed" in goals.values() and set(goals.values()) != {"completed"}:
         status = "partial"
     elif "failed" in goals.values() and not base.ticket_confirmation:
         status = "failed"
+    elif not plan.private and "completed" not in goals.values():
+        status = "partial"
     if goals.get("refund_status") == "failed":
         base = replace(base, guide="退款进度未知。" + base.guide)
     return base.combined(status, goals=tuple(goals.items()),
+                         target_order=tuple(dict(row, private_index=plan.position) for row in metadata),
                          sections=tuple(line for _, line in sorted(parts)), sources=tuple(sources),
                          citations=tuple(citations))

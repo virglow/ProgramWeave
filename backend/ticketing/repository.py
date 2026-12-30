@@ -48,6 +48,9 @@ class ProgramRepository:
         return self._query(self._SESSION_ROWS + """
             WHERE s.venue_name = ? ORDER BY s.start_at,s.session_id""", (name,))
 
+    def session(self, session_id):
+        return self._query(self._SESSION_ROWS + " WHERE s.session_id=?", (session_id,))
+
     def sessions(self, *, station_id=None, program_id=None, name="", city="", day=None, price=None):
         return self._query(self._SESSION_ROWS + """
             WHERE (:station IS NULL OR t.station_id=:station)

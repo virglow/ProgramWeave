@@ -6,6 +6,7 @@ import time
 from dataclasses import asdict
 
 from auth.models import AuthenticatedUser
+from core.ticket_profile import BETA, V010
 
 
 def digest(value):
@@ -13,8 +14,13 @@ def digest(value):
 
 
 class SessionStore:
-    def __init__(self, redis, *, idle=1800, lifetime=28800, clock=time.time, beta=False):
-        self.prefix = "pw:beta1:" if beta else "pw:"
+    def __init__(self, redis, *, idle=1800, lifetime=28800, clock=time.time, beta=False, profile=None):
+        if (beta and profile is not None) or profile not in (None, BETA, V010):
+            raise ValueError("invalid session profile")
+        self.profile = BETA if beta else profile
+        self.prefix = self.profile.prefix if self.profile else "pw:"
+        # Keep the frozen Beta counter layout. Formal counters are generation-specific.
+        self.login_prefix = (self.prefix if self.profile == V010 else "pw:") + "login:"
         if not 0 < idle <= lifetime:
             raise ValueError("登录超时配置无效")
         self.redis, self.clock = redis, clock
@@ -31,7 +37,7 @@ class SessionStore:
             local m = redis.call('INCR', KEYS[2])
             if m == 1 then redis.call('EXPIRE', KEYS[2], 60) end
             return {n,m}
-        """, 2, "pw:login:user:" + digest(username), "pw:login:peer:" + digest(peer))
+        """, 2, self.login_prefix + "user:" + digest(username), self.login_prefix + "peer:" + digest(peer))
         return count[0] <= 5 and count[1] <= 60
 
     async def create(self, uid, nickname, username, previous=None):
@@ -41,7 +47,7 @@ class SessionStore:
         async with self.redis.pipeline(transaction=True) as pipe:
             if previous:
                 pipe.delete(self.auth_key(previous))
-            pipe.delete("pw:login:user:" + digest(username))
+            pipe.delete(self.login_prefix + "user:" + digest(username))
             pipe.setex(self.auth_key(token), self.idle, json.dumps(asdict(user)))
             await pipe.execute()
         return user, token

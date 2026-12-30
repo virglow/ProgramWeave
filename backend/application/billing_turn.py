@@ -30,6 +30,11 @@ async def compose(request, router, outcome, assignments, public_failed):
         views = tuple(row for row in reads.parts if row["goal"] == item.goal)
         try:
             findings = await router.answer(item, views, remaining=reads.remaining())
+        except asyncio.CancelledError:
+            # Only a self-cancelled role within a mixed turn can fail independently.
+            if not request.mixed_branch or asyncio.current_task().cancelling():
+                raise
+            findings = None
         except TimeoutError:
             reads.discard_facts()
             if request.pause.action in {"resume", "resolve"}:

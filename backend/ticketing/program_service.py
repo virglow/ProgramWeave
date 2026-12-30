@@ -57,6 +57,11 @@ class ProgramService:
             return QueryResult(Status.MISSING_INFO)
         return self._lookup(lambda: self.repo.venue_sessions(venue_name))
 
+    def get_session(self, session_id):
+        if not session_id:
+            return QueryResult(Status.MISSING_INFO)
+        return self._lookup(lambda: self.repo.session(session_id), unique=True)
+
     def list_ticket_tiers(self, session_id):
         if not session_id:
             return QueryResult(Status.MISSING_INFO)

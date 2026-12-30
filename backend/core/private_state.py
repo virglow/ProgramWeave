@@ -1,6 +1,7 @@
 """Only internal references, never permissions or historical transaction facts."""
 from typing import Annotated, Literal
 from core.ticket_state import CandidateSet
+from core.compare_input import Comparison
 from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 Key = Annotated[str, Field(pattern=r"^[a-zA-Z0-9_-]{1,64}$")]
@@ -77,6 +78,8 @@ class State(Record):
     locating: Key | None = None
     public_shown: Instant | None = None
     public_page: CandidateSet | None = None
+    comparison: Comparison | None = Field(default=None, exclude_if=lambda v: v is None)
+    handoff_source: Key | None = Field(default=None, exclude_if=lambda v: v is None)
 
     def display_sources(self):
         return (self.page.origin if self.page else None,
@@ -103,7 +106,7 @@ class State(Record):
 
     def binding_basis(self, sequence):
         return (sequence, self.bound_origin, self.bound_version, self.needs_target, self.questions,
-                self.refund_request, self.paused if self.locating else None)
+                self.refund_request, self.paused if self.locating else None, self.handoff_source)
 
     def task_basis(self, sequence):
         return (self.binding_basis(sequence), self.task_origin, self.paused, self.conflict, self.locating)
@@ -112,13 +115,16 @@ class State(Record):
         public = self.public_page
         if public and not (public.shown_at <= now < min(public.expires_at, public.shown_at + 600)):
             public = None
+        comparison = self.comparison
+        if comparison and not 0 <= now - comparison.shown_at < 600:
+            comparison = None
         if invalidated:
             keep = self.paused
             if keep and ((keep.ref and keep.ref == self.bound)
                          or (keep.origin and keep.origin == self.task_origin)
                          or not 0 <= now-keep.since < 900):
                 keep = None
-            return State(needs_target=True, paused=keep, public_page=public)
+            return State(needs_target=True, paused=keep, public_page=public, comparison=comparison)
         page = self.page
         paused = self.paused if self.paused and 0 <= now-self.paused.since < 900 else None
         if self.locating and not paused:
@@ -132,6 +138,6 @@ class State(Record):
             page=page if page and 0 <= now-page.shown < 300 else None,
             paused=paused, conflict=conflict,
             locating=self.locating if paused and self.locating == paused.origin else None,
-            public_page=public,
+            public_page=public, comparison=comparison,
             public_shown=self.public_shown if self.public_shown is not None
             and 0 <= now-self.public_shown < 600 else None))

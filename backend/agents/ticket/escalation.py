@@ -2,14 +2,17 @@
 OFFICIAL = "请从购票平台官方订单页查找客服入口。"
 FIELDS = {
     "reason_code": {"manual_review": "本次记录需要人工核验"},
-    "reported": {"not_received": "用户反馈暂未收到票", "charged": "用户反馈已扣款"},
+    "reported": {"not_received": "用户反馈暂未收到票", "charged": "用户反馈已扣款",
+                 "not_issued": "用户反馈未出票"},
     "verified": {
         "issued": "平台已出票", "issuing": "平台出票处理中", "issue_failed": "平台出票失败",
         "paid": "平台已支付", "unpaid": "平台未支付", "applied": "已申请退款",
         "refunding": "退款处理中", "refund_failed": "退款失败", "credited": "退款已到账",
     },
     "gap": {"issuance": "出票状态待核实", "payment": "支付状态待核实", "refund": "退款进度待核实",
-            "delivery": "仍需核对收票情况及取票方式", "charge": "仍需核对扣款与平台记录的差异"},
+            "delivery": "仍需核对收票情况及取票方式", "charge": "仍需核对扣款与平台记录的差异",
+            "issue_difference": "仍需核对出票记录与反馈的差异",
+            "payment_issuance": "支付与出票记录的差异待核实"},
 }
 
 
@@ -28,6 +31,9 @@ def valid(views):
             return False
     return (("delivery" not in unique or {"not_received", "issued"} <= unique)
             and ("charge" not in unique or {"charged", "unpaid"} <= unique)
+            and ("issue_difference" not in unique or {"not_issued", "issued"} <= unique)
+            and ("payment_issuance" not in unique or {"paid", "issue_failed"} <= unique
+                 or {"unpaid", "issued"} <= unique)
             and ("manual_review" not in unique or any("verified" in row for row in views)))
 
 
